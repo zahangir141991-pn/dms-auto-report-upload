@@ -1,6 +1,6 @@
 // Dedicated, disabled-by-default DMS report ingestion Worker.
 // Never add credentials, report rows or Gmail attachments to a repository.
-import { firebase, databaseUrl } from './firebase-service.mjs';
+import { firebase, databaseUrl, serviceAccount } from './firebase-service.mjs';
 
 const TYPES = ['Morning', 'Noon', 'Afternoon', 'Evening', 'Night'];
 const MONTHS = ['JAN','FEB','MAR','APR','MAY','JUN','JUL','AUG','SEP','OCT','NOV','DEC'];
@@ -182,6 +182,39 @@ export function buildPatch(report,hash){
   patch['dms_live_update_signal']={type:key,revision:STAMP,uploadId};
   return {patch,meta};
 }
+
+const DRIVE_SCOPE='https://www.googleapis.com/auth/drive.readonly';
+const EXPECTED_SERVICE_ACCOUNT='firebase-adminsdk-fbsvc@visit-report-ea224.iam.gserviceaccount.com';
+const jwtPart = obj => bytesB64(encoder.encode(JSON.stringify(obj)));
+function bytesB64(bytes){return btoa(String.fromCharCode(...bytes)).replace(/=/g,'').replace(/\+/g,'-').replace(/\//g,'_');}
+async function driveToken(env,request=fetch){
+  const credential=serviceAccount(env);
+  if(credential.account.client_email!==EXPECTED_SERVICE_ACCOUNT)reject('DRIVE_SERVICE_ACCOUNT_MISMATCH',503);
+  const now=Math.floor(Date.now()/1000);
+  const assertionBody=jwtPart({alg:'RS256',typ:'JWT'})+'.'+jwtPart({iss:credential.account.client_email,scope:DRIVE_SCOPE,aud:'https://oauth2.googleapis.com/token',iat:now,exp:now+3600});
+  const sig=await crypto.subtle.sign('RSASSA-PKCS1-v1_5',await credential.key,encoder.encode(assertionBody));
+  const result=await request('https://oauth2.googleapis.com/token',{method:'POST',headers:{'content-type':'application/x-www-form-urlencoded'},body:new URLSearchParams({grant_type:'urn:ietf:params:oauth:grant-type:jwt-bearer',assertion:assertionBody+'.'+bytesB64(new Uint8Array(sig))})});
+  if(!result.ok)reject('DRIVE_TOKEN_FAILED',503);
+  const data=await result.json();if(typeof data.access_token!=='string'||!data.access_token)reject('DRIVE_TOKEN_FAILED',503);
+  return data.access_token;
+}
+export async function probeDrive(env,request=fetch){
+  const token=await driveToken(env,request);
+  const folder=String(env.DMS_DRIVE_QUEUE_FOLDER_ID||'');
+  if(folder&&!/^[A-Za-z0-9_-]{10,150}$/.test(folder))reject('DRIVE_FOLDER_INVALID',503);
+  const endpoint=folder
+    ? 'https://www.googleapis.com/drive/v3/files/'+encodeURIComponent(folder)+'?fields=id,mimeType,trashed'
+    : 'https://www.googleapis.com/drive/v3/files?'+new URLSearchParams({q:"'root' in parents and trashed=false",fields:'files(id)',pageSize:'1'});
+  const response=await request(endpoint,{headers:{Authorization:'Bearer '+token}});
+  if(!response.ok){
+    let reason='DRIVE_API_UNAVAILABLE';try{const error=await response.json();if(error?.error?.errors?.some(x=>x.reason==='accessNotConfigured')||error?.error?.details?.some(x=>x.reason==='SERVICE_DISABLED'))reason='DRIVE_API_DISABLED';else if(response.status===404)reason='DRIVE_FOLDER_NOT_ACCESSIBLE';}catch{}
+    reject(reason,503);
+  }
+  const data=await response.json();
+  if(folder&&(data.mimeType!=='application/vnd.google-apps.folder'||data.trashed===true||data.id!==folder))reject('DRIVE_FOLDER_INVALID',503);
+  return {ok:true,driveApiReady:true,folderVerified:!!folder};
+}
+
 async function body(req){
   if(!req.headers.get('content-type')?.toLowerCase().startsWith('application/json'))reject('JSON_REQUIRED',415);
   const size=Number(req.headers.get('content-length')||0);
@@ -199,10 +232,11 @@ export function createHandler(db=firebase,clock=Date.now){
   return {async fetch(req,env){
     try {
       const url=new URL(req.url);
-      if(url.pathname!=='/report/upload')return reply(404,{ok:false,error:'NOT_FOUND'});
+      if(!['/report/upload','/report/drive-probe'].includes(url.pathname))return reply(404,{ok:false,error:'NOT_FOUND'});
       if(req.method!=='POST')return reply(405,{ok:false,error:'POST_REQUIRED'});
       if(!await allowed(req,env))return reply(401,{ok:false,error:'UNAUTHORIZED'});
       if((env.FIREBASE_PROJECT_ID||PROJECT)!==PROJECT||databaseUrl(env)!==DATABASE)reject('WRONG_PROJECT',503);
+      if(url.pathname==='/report/drive-probe')return reply(200,await probeDrive(env));
       const input=await body(req);
       const report=validateReport(input,env,clock());
       const hash=hex(await sha256(JSON.stringify([report.reportDate,report.headers,report.rows])));
