@@ -1,0 +1,14 @@
+# Cloudflare Workers Builds: root directory server/auto-report.
+name = "dms-auto-report-upload"
+main = "dms-auto-report-worker.mjs"
+compatibility_date = "2026-10-18"
+workers_dev = true
+keep_vars = true
+
+[vars]
+FIREBASE_PROJECT_ID = "visit-report-ea224"
+FIREBASE_DATABASE_URL = "https://visit-report-ea224-default-rtdb.firebaseio.com"
+DMS_AUTO_REPORT_ENABLED = "false"
+
+# Configure FIREBASE_SERVICE_ACCOUNT and DMS_AUTO_REPORT_TOKEN as encrypted
+# secrets, and the DH wallet as a private runtime variable. Never commit them.
