@@ -1,6 +1,6 @@
 // Dedicated, disabled-by-default DMS report ingestion Worker.
 // Never add credentials, report rows or Gmail attachments to a repository.
-import { firebase, databaseUrl, serviceAccount } from './firebase-service.mjs';
+import { databaseUrl } from './firebase-service.mjs';
 
 const TYPES = ['Morning', 'Noon', 'Afternoon', 'Evening', 'Night'];
 const MONTHS = ['JAN','FEB','MAR','APR','MAY','JUN','JUL','AUG','SEP','OCT','NOV','DEC'];
@@ -183,58 +183,55 @@ export function buildPatch(report,hash){
   return {patch,meta};
 }
 
-const DRIVE_SCOPE='https://www.googleapis.com/auth/drive.readonly';
-const EXPECTED_SERVICE_ACCOUNT='firebase-adminsdk-fbsvc@visit-report-ea224.iam.gserviceaccount.com';
-const jwtPart = obj => bytesB64(encoder.encode(JSON.stringify(obj)));
-function bytesB64(bytes){return btoa(String.fromCharCode(...bytes)).replace(/=/g,'').replace(/\+/g,'-').replace(/\//g,'_');}
-// Checked only after authenticating the dedicated upload token. Return a fixed,
-// allowlisted status, never a key, account payload, Google response or report row.
-async function verifiedServiceCredential(env){
-  let credential;
-  try{credential=serviceAccount(env);}catch(error){
-    const known=['SERVICE_ACCOUNT_INVALID_JSON','SERVICE_ACCOUNT_WRONG_PROJECT_OR_FIELDS','SERVICE_ACCOUNT_PRIVATE_KEY_INVALID'];
-    reject(known.includes(error?.message)?error.message:'SERVICE_ACCOUNT_KEY_PARSE_FAILED',503);
-  }
-  try{await credential.key;}catch{reject('SERVICE_ACCOUNT_KEY_IMPORT_FAILED',503);}
-  return credential;
+// Restricted Firebase Auth identity. This worker never uses a project Admin key.
+const identityTokenCache=new Map();
+const validApiKey=k=>typeof k==='string'&&/^AIza[0-9A-Za-z_-]{30,50}$/.test(k);
+function scopedConfig(env){
+  let c;try{c=JSON.parse(String(env.DMS_FIREBASE_AUTH||''));}catch{reject('SCOPED_CREDENTIAL_REQUIRED',503);}
+  if(!c||!validApiKey(c.apiKey)||typeof c.refreshToken!=='string'||c.refreshToken.length<30||!/^[-_A-Za-z0-9]{10,128}$/.test(c.uid||''))reject('SCOPED_CREDENTIAL_INVALID',503);
+  return c;
+}
+function verifyIdToken(token,uid){
+  try{
+    const p=token.split('.')[1];const claims=JSON.parse(atob(p.replace(/-/g,'+').replace(/_/g,'/').padEnd(Math.ceil(p.length/4)*4,'=')));
+    if(claims.aud!==PROJECT||claims.iss!=='https://securetoken.google.com/'+PROJECT||claims.sub!==uid||claims.firebase?.sign_in_provider!=='anonymous'||claims.exp*1000<=Date.now())throw Error('invalid');
+  }catch{reject('SCOPED_IDENTITY_MISMATCH',503);}
+}
+async function authRequest(url,opts,request=fetch){
+  try{return await request(url,{...opts,signal:AbortSignal.timeout(12000)});}catch{reject('FIREBASE_AUTH_CONNECTION_FAILED',503);}
+}
+export async function provisionScopedIdentity(input,env,request=fetch){
+  if(env.DMS_AUTH_PROVISION_ENABLED!=='true'||env.DMS_AUTO_REPORT_ENABLED==='true'||env.DMS_FIREBASE_AUTH)reject('PROVISIONING_DISABLED',503);
+  const key=input?.apiKey;if(!validApiKey(key))reject('FIREBASE_API_KEY_INVALID');
+  const r=await authRequest('https://identitytoolkit.googleapis.com/v1/accounts:signUp?key='+encodeURIComponent(key),{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({returnSecureToken:true})},request);
+  if(!r.ok)reject('FIREBASE_IDENTITY_CREATION_FAILED',503);
+  const v=await r.json();if(typeof v.refreshToken!=='string'||v.refreshToken.length<30||!/^[-_A-Za-z0-9]{10,128}$/.test(v.localId||'')||typeof v.idToken!=='string')reject('FIREBASE_IDENTITY_RESPONSE_INVALID',503);
+  verifyIdToken(v.idToken,v.localId);
+  // Only the authenticated owner receives the newly created credential once.
+  // Store immediately in encrypted Worker secret DMS_FIREBASE_AUTH; never log it.
+  return {ok:true,uid:v.localId,credential:{apiKey:key,refreshToken:v.refreshToken,uid:v.localId}};
+}
+export async function fetchScopedIdToken(env,request=fetch){
+  const conf=scopedConfig(env);const cached=identityTokenCache.get(conf.uid);
+  if(cached?.refresh===conf.refreshToken&&cached.exp>Date.now()+60000)return cached.token;
+  const r=await authRequest('https://securetoken.googleapis.com/v1/token?key='+encodeURIComponent(conf.apiKey),{method:'POST',headers:{'content-type':'application/x-www-form-urlencoded'},body:new URLSearchParams({grant_type:'refresh_token',refresh_token:conf.refreshToken})},request);
+  if(!r.ok)reject('SCOPED_REFRESH_FAILED',503);
+  const v=await r.json();if(v.user_id!==conf.uid||typeof v.id_token!=='string')reject('SCOPED_IDENTITY_MISMATCH',503);
+  verifyIdToken(v.id_token,conf.uid);
+  identityTokenCache.clear();identityTokenCache.set(conf.uid,{refresh:conf.refreshToken,token:v.id_token,exp:Date.now()+Math.min(Number(v.expires_in||3600),3600)*1000});
+  return v.id_token;
+}
+export async function scopedFirebase(env,path,opts={},request=fetch){
+  const token=await fetchScopedIdToken(env,request);
+  const url=new URL(databaseUrl(env)+'/'+path+'.json');url.searchParams.set('auth',token);
+  try{return await request(url,{...opts,signal:AbortSignal.timeout(12000)});}catch{reject('FIREBASE_READ_CONNECTION_FAILED',503);}
 }
 async function probeFirebase(env,db){
-  await verifiedServiceCredential(env);
-  let response;
-  try{response=await db(env,'morning_report_current');}catch(error){
-    reject(error?.message==='GOOGLE_SERVICE_ACCOUNT_AUTH_FAILED'?'GOOGLE_SERVICE_ACCOUNT_AUTH_FAILED':'FIREBASE_READ_CONNECTION_FAILED',503);
-  }
+  // The fixed current-report metadata path is read only; no metadata is returned.
+  const response=await db(env,'morning_report_current');
   if(!response.ok)reject('FIREBASE_READ_PERMISSION_FAILED',503);
-  // Do not return, log or process the live metadata.
   if(response.body)await response.body.cancel();
   return {ok:true,firebaseReadReady:true};
-}
-async function driveToken(env,request=fetch){
-  const credential=await verifiedServiceCredential(env);
-  if(credential.account.client_email!==EXPECTED_SERVICE_ACCOUNT)reject('DRIVE_SERVICE_ACCOUNT_MISMATCH',503);
-  const now=Math.floor(Date.now()/1000);
-  const assertionBody=jwtPart({alg:'RS256',typ:'JWT'})+'.'+jwtPart({iss:credential.account.client_email,scope:DRIVE_SCOPE,aud:'https://oauth2.googleapis.com/token',iat:now,exp:now+3600});
-  const sig=await crypto.subtle.sign('RSASSA-PKCS1-v1_5',await credential.key,encoder.encode(assertionBody));
-  const result=await request('https://oauth2.googleapis.com/token',{method:'POST',headers:{'content-type':'application/x-www-form-urlencoded'},body:new URLSearchParams({grant_type:'urn:ietf:params:oauth:grant-type:jwt-bearer',assertion:assertionBody+'.'+bytesB64(new Uint8Array(sig))})});
-  if(!result.ok)reject('DRIVE_TOKEN_FAILED',503);
-  const data=await result.json();if(typeof data.access_token!=='string'||!data.access_token)reject('DRIVE_TOKEN_FAILED',503);
-  return data.access_token;
-}
-export async function probeDrive(env,request=fetch){
-  const token=await driveToken(env,request);
-  const folder=String(env.DMS_DRIVE_QUEUE_FOLDER_ID||'');
-  if(folder&&!/^[A-Za-z0-9_-]{10,150}$/.test(folder))reject('DRIVE_FOLDER_INVALID',503);
-  const endpoint=folder
-    ? 'https://www.googleapis.com/drive/v3/files/'+encodeURIComponent(folder)+'?fields=id,mimeType,trashed'
-    : 'https://www.googleapis.com/drive/v3/files?'+new URLSearchParams({q:"'root' in parents and trashed=false",fields:'files(id)',pageSize:'1'});
-  const response=await request(endpoint,{headers:{Authorization:'Bearer '+token}});
-  if(!response.ok){
-    let reason='DRIVE_API_UNAVAILABLE';try{const error=await response.json();if(error?.error?.errors?.some(x=>x.reason==='accessNotConfigured')||error?.error?.details?.some(x=>x.reason==='SERVICE_DISABLED'))reason='DRIVE_API_DISABLED';else if(response.status===404)reason='DRIVE_FOLDER_NOT_ACCESSIBLE';}catch{}
-    reject(reason,503);
-  }
-  const data=await response.json();
-  if(folder&&(data.mimeType!=='application/vnd.google-apps.folder'||data.trashed===true||data.id!==folder))reject('DRIVE_FOLDER_INVALID',503);
-  return {ok:true,driveApiReady:true,folderVerified:!!folder};
 }
 
 async function body(req){
@@ -250,15 +247,15 @@ async function body(req){
   for(const p of parts){merged.set(p,offset);offset+=p.byteLength;}
   try{return JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(merged));}catch{reject('INVALID_JSON');}
 }
-export function createHandler(db=firebase,clock=Date.now){
+export function createHandler(db=scopedFirebase,clock=Date.now){
   return {async fetch(req,env){
     try {
       const url=new URL(req.url);
-      if(!['/report/upload','/report/drive-probe','/report/connection-check'].includes(url.pathname))return reply(404,{ok:false,error:'NOT_FOUND'});
+      if(!['/report/upload','/report/connection-check','/report/provision-identity'].includes(url.pathname))return reply(404,{ok:false,error:'NOT_FOUND'});
       if(req.method!=='POST')return reply(405,{ok:false,error:'POST_REQUIRED'});
       if(!await allowed(req,env))return reply(401,{ok:false,error:'UNAUTHORIZED'});
       if((env.FIREBASE_PROJECT_ID||PROJECT)!==PROJECT||databaseUrl(env)!==DATABASE)reject('WRONG_PROJECT',503);
-      if(url.pathname==='/report/drive-probe')return reply(200,await probeDrive(env));
+      if(url.pathname==='/report/provision-identity')return reply(200,await provisionScopedIdentity(await body(req),env));
       if(url.pathname==='/report/connection-check')return reply(200,await probeFirebase(env,db));
       const input=await body(req);
       const report=validateReport(input,env,clock());
