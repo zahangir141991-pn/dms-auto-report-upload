@@ -187,8 +187,30 @@ const DRIVE_SCOPE='https://www.googleapis.com/auth/drive.readonly';
 const EXPECTED_SERVICE_ACCOUNT='firebase-adminsdk-fbsvc@visit-report-ea224.iam.gserviceaccount.com';
 const jwtPart = obj => bytesB64(encoder.encode(JSON.stringify(obj)));
 function bytesB64(bytes){return btoa(String.fromCharCode(...bytes)).replace(/=/g,'').replace(/\+/g,'-').replace(/\//g,'_');}
+// Checked only after authenticating the dedicated upload token. Return a fixed,
+// allowlisted status, never a key, account payload, Google response or report row.
+async function verifiedServiceCredential(env){
+  let credential;
+  try{credential=serviceAccount(env);}catch(error){
+    const known=['SERVICE_ACCOUNT_INVALID_JSON','SERVICE_ACCOUNT_WRONG_PROJECT_OR_FIELDS','SERVICE_ACCOUNT_PRIVATE_KEY_INVALID'];
+    reject(known.includes(error?.message)?error.message:'SERVICE_ACCOUNT_KEY_PARSE_FAILED',503);
+  }
+  try{await credential.key;}catch{reject('SERVICE_ACCOUNT_KEY_IMPORT_FAILED',503);}
+  return credential;
+}
+async function probeFirebase(env,db){
+  await verifiedServiceCredential(env);
+  let response;
+  try{response=await db(env,'morning_report_current');}catch(error){
+    reject(error?.message==='GOOGLE_SERVICE_ACCOUNT_AUTH_FAILED'?'GOOGLE_SERVICE_ACCOUNT_AUTH_FAILED':'FIREBASE_READ_CONNECTION_FAILED',503);
+  }
+  if(!response.ok)reject('FIREBASE_READ_PERMISSION_FAILED',503);
+  // Do not return, log or process the live metadata.
+  if(response.body)await response.body.cancel();
+  return {ok:true,firebaseReadReady:true};
+}
 async function driveToken(env,request=fetch){
-  const credential=serviceAccount(env);
+  const credential=await verifiedServiceCredential(env);
   if(credential.account.client_email!==EXPECTED_SERVICE_ACCOUNT)reject('DRIVE_SERVICE_ACCOUNT_MISMATCH',503);
   const now=Math.floor(Date.now()/1000);
   const assertionBody=jwtPart({alg:'RS256',typ:'JWT'})+'.'+jwtPart({iss:credential.account.client_email,scope:DRIVE_SCOPE,aud:'https://oauth2.googleapis.com/token',iat:now,exp:now+3600});
@@ -232,11 +254,12 @@ export function createHandler(db=firebase,clock=Date.now){
   return {async fetch(req,env){
     try {
       const url=new URL(req.url);
-      if(!['/report/upload','/report/drive-probe'].includes(url.pathname))return reply(404,{ok:false,error:'NOT_FOUND'});
+      if(!['/report/upload','/report/drive-probe','/report/connection-check'].includes(url.pathname))return reply(404,{ok:false,error:'NOT_FOUND'});
       if(req.method!=='POST')return reply(405,{ok:false,error:'POST_REQUIRED'});
       if(!await allowed(req,env))return reply(401,{ok:false,error:'UNAUTHORIZED'});
       if((env.FIREBASE_PROJECT_ID||PROJECT)!==PROJECT||databaseUrl(env)!==DATABASE)reject('WRONG_PROJECT',503);
       if(url.pathname==='/report/drive-probe')return reply(200,await probeDrive(env));
+      if(url.pathname==='/report/connection-check')return reply(200,await probeFirebase(env,db));
       const input=await body(req);
       const report=validateReport(input,env,clock());
       const hash=hex(await sha256(JSON.stringify([report.reportDate,report.headers,report.rows])));
